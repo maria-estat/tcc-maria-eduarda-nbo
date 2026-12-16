@@ -7,3 +7,4 @@
 *.csv
 *.parquet
 *.duckdb
+*_files/

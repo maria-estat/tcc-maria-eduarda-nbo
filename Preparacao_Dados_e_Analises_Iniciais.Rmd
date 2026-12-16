@@ -1,0 +1,291 @@
+---
+title: "Análises Iniciais - TCC - Maria Eduarda"
+author: "Maria Eduarda"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+---
+
+# Tratamentos Iniciais
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE,
+  fig.width = 9, fig.height = 5, dpi = 110
+)
+
+# Pacotes principais
+library(DBI)
+library(duckdb)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(scales)
+library(forcats)
+library(knitr)
+library(kableExtra)
+
+# Configurações visuais globais
+theme_set(theme_minimal(base_size = 12))
+options(knitr.kable.NA = "—")
+
+# Funções auxiliares de formatação (padrão brasileiro)
+fmt_n   <- function(x) format(x, big.mark = ".", decimal.mark = ",", scientific = FALSE, trim = TRUE)
+fmt_pct <- function(x, d = 1) paste0(formatC(100 * x, format = "f", digits = d, decimal.mark = ","), "%")
+tab     <- function(d, ...) {
+  kable(d, format.args = list(big.mark = ".", decimal.mark = ","), ...) |>
+    kable_styling(bootstrap_options = c("striped", "condensed"), full_width = FALSE)
+}
+
+# 1. Conexão com o banco local DuckDB (persiste as tabelas no disco)
+con <- dbConnect(duckdb(), dbdir = "santander_desc.duckdb")
+invisible(dbExecute(con, "SET memory_limit = '8GB'"))
+
+# 2. Dicionário traduzido dos 24 produtos bancários
+dic_prod <- tibble::tribble(
+  ~col,                 ~nome,
+  "ind_ahor_fin_ult1",  "Conta poupança",
+  "ind_aval_fin_ult1",  "Garantias",
+  "ind_cco_fin_ult1",   "Conta corrente",
+  "ind_cder_fin_ult1",  "Conta derivada",
+  "ind_cno_fin_ult1",   "Conta salário",
+  "ind_ctju_fin_ult1",  "Conta júnior",
+  "ind_ctma_fin_ult1",  "Conta más particular",
+  "ind_ctop_fin_ult1",  "Conta particular",
+  "ind_ctpp_fin_ult1",  "Conta particular plus",
+  "ind_deco_fin_ult1",  "Depósito curto prazo",
+  "ind_deme_fin_ult1",  "Depósito médio prazo",
+  "ind_dela_fin_ult1",  "Depósito longo prazo",
+  "ind_ecue_fin_ult1",  "Conta digital (e-account)",
+  "ind_fond_fin_ult1",  "Fundos",
+  "ind_hip_fin_ult1",   "Hipoteca",
+  "ind_plan_fin_ult1",  "Plano de pensão",
+  "ind_pres_fin_ult1",  "Empréstimos",
+  "ind_reca_fin_ult1",  "Impostos",
+  "ind_tjcr_fin_ult1",  "Cartão de crédito",
+  "ind_valo_fin_ult1",  "Valores mobiliários",
+  "ind_viv_fin_ult1",   "Conta habitação",
+  "ind_nomina_ult1",    "Folha de pagamento",
+  "ind_nom_pens_ult1",  "Pensões (folha)",
+  "ind_recibo_ult1",    "Débito direto"
+) |>
+    mutate(curto = gsub("^ind_|_fin_ult1$|_ult1$", "", col))
+
+
+prods <- dic_prod$col
+
+# 3. Checagem rápida de integridade do arquivo Parquet
+cols_origem <- dbGetQuery(con, "DESCRIBE SELECT * FROM read_parquet('train.parquet')")$column_name
+stopifnot(all(prods %in% cols_origem), length(cols_origem) == 48)
+```
+
+
+```{r tabela-treino}
+cat_cols <- c("ind_empleado", "pais_residencia", "sexo", "indrel", "indresi", "indext",
+              "indfall", "canal_entrada", "cod_prov", "nomprov", "tiprel_1mes",
+              "segmento", "conyuemp", "tipodom")
+int_cols <- c("age", "antiguedad", "ind_nuevo", "ind_actividad_cliente")
+
+if (!dbExistsTable(con, "treino")) {
+  sql_colunas <- c(
+    "CAST(fecha_dato AS DATE) AS fecha_dato",
+    "CAST(ncodpers AS BIGINT) AS ncodpers",
+    paste0("NULLIF(NULLIF(TRIM(", cat_cols, "), 'NA'), '') AS ", cat_cols),
+    "NULLIF(NULLIF(REPLACE(TRIM(indrel_1mes), '.0', ''), 'NA'), '') AS indrel_1mes",
+    paste0("TRY_CAST(TRIM(", int_cols, ") AS INTEGER) AS ", int_cols),
+    "TRY_CAST(TRIM(fecha_alta) AS DATE) AS fecha_alta",
+    "TRY_CAST(TRIM(ult_fec_cli_1t) AS DATE) AS ult_fec_cli_1t",
+    "TRY_CAST(TRIM(renta) AS DOUBLE) AS renta",
+    paste0("TRY_CAST(", prods, " AS INTEGER) AS ", prods)
+  )
+
+  dbExecute(con, paste0(
+    "CREATE TABLE treino AS SELECT ",
+    paste(sql_colunas, collapse = ",\n"),
+    " FROM read_parquet('train.parquet')"
+  ))
+}
+
+cols <- dbGetQuery(con, "DESCRIBE treino")$column_name
+```
+
+## Preparação da Base para Modelagem 
+```{r base-modelagem}
+if (!dbExistsTable(con, "base_modelagem")) {
+
+  expr_prods_atual <- paste(prods, collapse = ", ")
+  expr_lag_prods   <- paste0("LAG(COALESCE(", prods, ", 0)) OVER w AS l_", prods, collapse = ",\n        ")
+  expr_soma_entrou <- paste0("CASE WHEN COALESCE(", prods, ", 0) = 1 AND l_", prods, " = 0 THEN 1 ELSE 0 END", collapse = " + ")
+  expr_soma_saiu   <- paste0("CASE WHEN COALESCE(", prods, ", 0) = 0 AND l_", prods, " = 1 THEN 1 ELSE 0 END", collapse = " + ")
+  expr_total_ativo <- paste0("COALESCE(", prods, ", 0)", collapse = " + ")
+
+  query_modelagem <- sprintf("
+    CREATE TABLE base_modelagem AS
+    WITH 
+    mensal_mov AS (
+      SELECT
+        ncodpers, fecha_dato,
+        CAST(EXTRACT(quarter FROM fecha_dato) AS VARCHAR) || 'T' || RIGHT(CAST(EXTRACT(year FROM fecha_dato) AS VARCHAR), 2) AS tri_label,
+        (EXTRACT(year FROM fecha_dato) - 2015) * 4 + EXTRACT(quarter FROM fecha_dato) AS tri_idx,
+        age, sexo, renta, segmento, antiguedad, ind_actividad_cliente, canal_entrada, nomprov,
+        (%s) AS n_prods_mes,
+        LAG(fecha_dato) OVER w AS l_data,
+        %s,
+        %s
+      FROM treino
+      WINDOW w AS (PARTITION BY ncodpers ORDER BY fecha_dato)
+    ),
+    mensal_eventos AS (
+      SELECT
+        ncodpers, fecha_dato, tri_label, tri_idx,
+        age, sexo, renta, segmento, antiguedad, ind_actividad_cliente, canal_entrada, nomprov,
+        n_prods_mes,
+        CASE WHEN l_data IS NOT NULL AND DATEDIFF('month', l_data, fecha_dato) = 1 THEN (%s) ELSE 0 END AS qtd_contratados_mes,
+        CASE WHEN l_data IS NOT NULL AND DATEDIFF('month', l_data, fecha_dato) = 1 THEN (%s) ELSE 0 END AS qtd_cancelados_mes
+      FROM mensal_mov
+    ),
+    trimestral AS (
+      SELECT
+        ncodpers, tri_label, tri_idx,
+        MAX(CASE WHEN qtd_contratados_mes > 0 THEN 1 ELSE 0 END) AS contratou_tri,
+        MAX(CASE WHEN qtd_cancelados_mes > 0 THEN 1 ELSE 0 END) AS cancelou_tri,
+        ARG_MAX(n_prods_mes, fecha_dato) AS n_prods_fim_tri,
+        ARG_MAX(ind_actividad_cliente, fecha_dato) AS ativo_fim_tri
+      FROM mensal_eventos
+      GROUP BY 1, 2, 3
+    ),
+    perfil_recente AS (
+      SELECT
+        ncodpers,
+        ARG_MAX(age, fecha_dato) FILTER (WHERE age IS NOT NULL) AS age,
+        ARG_MAX(sexo, fecha_dato) FILTER (WHERE sexo IS NOT NULL) AS sexo,
+        ARG_MAX(renta, fecha_dato) FILTER (WHERE renta IS NOT NULL) AS renta,
+        ARG_MAX(segmento, fecha_dato) FILTER (WHERE segmento IS NOT NULL) AS segmento,
+        ARG_MAX(antiguedad, fecha_dato) FILTER (WHERE antiguedad IS NOT NULL) AS antiguedad,
+        ARG_MAX(canal_entrada, fecha_dato) FILTER (WHERE canal_entrada IS NOT NULL) AS canal_entrada,
+        ARG_MAX(nomprov, fecha_dato) FILTER (WHERE nomprov IS NOT NULL) AS nomprov
+      FROM treino
+      WHERE fecha_dato <= '2016-03-31'
+      GROUP BY 1
+    )
+    SELECT
+      p.*,
+      COALESCE(MAX(CASE WHEN t.tri_label = '2T15' THEN t.contratou_tri END), 0) AS contratou_2T15,
+      COALESCE(MAX(CASE WHEN t.tri_label = '3T15' THEN t.contratou_tri END), 0) AS contratou_3T15,
+      COALESCE(MAX(CASE WHEN t.tri_label = '4T15' THEN t.contratou_tri END), 0) AS contratou_4T15,
+      COALESCE(MAX(CASE WHEN t.tri_label = '1T16' THEN t.contratou_tri END), 0) AS contratou_1T16,
+      COALESCE(MAX(CASE WHEN t.tri_label = '2T16' THEN t.contratou_tri END), 0) AS contratou_2T16,
+      COALESCE(MAX(CASE WHEN t.tri_label = '2T15' THEN t.cancelou_tri END), 0) AS cancelou_2T15,
+      COALESCE(MAX(CASE WHEN t.tri_label = '3T15' THEN t.cancelou_tri END), 0) AS cancelou_3T15,
+      COALESCE(MAX(CASE WHEN t.tri_label = '4T15' THEN t.cancelou_tri END), 0) AS cancelou_4T15,
+      COALESCE(MAX(CASE WHEN t.tri_label = '1T16' THEN t.cancelou_tri END), 0) AS cancelou_1T16,
+      COALESCE(MAX(CASE WHEN t.tri_label = '2T16' THEN t.cancelou_tri END), 0) AS cancelou_2T16,
+      COALESCE(MAX(CASE WHEN t.tri_label = '1T15' THEN t.n_prods_fim_tri END), 0) AS qtd_prods_1T15,
+      COALESCE(MAX(CASE WHEN t.tri_label = '2T15' THEN t.n_prods_fim_tri END), 0) AS qtd_prods_2T15,
+      COALESCE(MAX(CASE WHEN t.tri_label = '3T15' THEN t.n_prods_fim_tri END), 0) AS qtd_prods_3T15,
+      COALESCE(MAX(CASE WHEN t.tri_label = '4T15' THEN t.n_prods_fim_tri END), 0) AS qtd_prods_4T15,
+      COALESCE(MAX(CASE WHEN t.tri_label = '1T16' THEN t.n_prods_fim_tri END), 0) AS qtd_prods_1T16,
+      COALESCE(5 - MAX(CASE WHEN t.tri_idx <= 5 AND t.contratou_tri = 1 THEN t.tri_idx END), 99) AS tris_sem_contratar_1T16,
+      COALESCE(5 - MAX(CASE WHEN t.tri_idx <= 5 AND t.cancelou_tri = 1 THEN t.tri_idx END), 99) AS tris_sem_cancelar_1T16,
+      COALESCE(5 - MAX(CASE WHEN t.tri_idx <= 5 AND t.n_prods_fim_tri > 0 THEN t.tri_idx END), 99) AS tris_sem_possuir_prod_1T16,
+      COALESCE(5 - MAX(CASE WHEN t.tri_idx <= 5 AND t.ativo_fim_tri = 1 THEN t.tri_idx END), 99) AS tris_inativo_1T16
+    FROM perfil_recente p
+    LEFT JOIN trimestral t ON p.ncodpers = t.ncodpers
+    GROUP BY p.ncodpers, p.age, p.sexo, p.renta, p.segmento, p.antiguedad, p.canal_entrada, p.nomprov
+  ", expr_total_ativo, expr_prods_atual, expr_lag_prods, expr_soma_entrou, expr_soma_saiu)
+
+  dbExecute(con, query_modelagem)
+}
+
+dbGetQuery(con, "SELECT COUNT(*) AS total_clientes FROM base_modelagem") |> tab()
+
+```
+
+## Verificações Após Transformações
+# Checagens de lógica
+``` {r validacoes}
+# 1. Unicidade (deve retornar 0 duplicados)
+dbGetQuery(con, "
+  SELECT COUNT(*) AS total_linhas,
+         COUNT(DISTINCT ncodpers) AS clientes_unicos,
+         COUNT(*) - COUNT(DISTINCT ncodpers) AS duplicados
+  FROM base_modelagem
+") |> tab()
+
+# 2. Distribuição das flags por trimestre (confere desbalanceamento e se há variação)
+dbGetQuery(con, "
+  SELECT
+    AVG(contratou_2T15) AS taxa_cont_2T15,
+    AVG(contratou_3T15) AS taxa_cont_3T15,
+    AVG(contratou_4T15) AS taxa_cont_4T15,
+    AVG(contratou_1T16) AS taxa_cont_1T16,
+    AVG(contratou_2T16) AS taxa_cont_2T16_alvo,
+    AVG(cancelou_1T16)  AS taxa_canc_1T16,
+    AVG(cancelou_2T16)  AS taxa_canc_2T16
+  FROM base_modelagem
+") |> mutate(across(everything(), ~ fmt_pct(.x, 2))) |> tab()
+
+# 3. Teste de consistência lógica (deve retornar 0 inconsistências)
+# - Se contratou_1T16 == 1, tris_sem_contratar_1T16 TEM que ser 0
+# - Se cancelou_1T16 == 1, tris_sem_cancelar_1T16 TEM que ser 0
+# - Se qtd_prods_1T16 > 0, tris_sem_possuir_prod_1T16 TEM que ser 0
+dbGetQuery(con, "
+  SELECT
+    SUM(CASE WHEN contratou_1T16 = 1 AND tris_sem_contratar_1T16 != 0 THEN 1 ELSE 0 END) AS erro_recencia_cont,
+    SUM(CASE WHEN cancelou_1T16 = 1 AND tris_sem_cancelar_1T16 != 0 THEN 1 ELSE 0 END) AS erro_recencia_canc,
+    SUM(CASE WHEN qtd_prods_1T16 > 0 AND tris_sem_possuir_prod_1T16 != 0 THEN 1 ELSE 0 END) AS erro_recencia_posse
+  FROM base_modelagem
+") |> tab()
+
+# 4. Distribuição das variáveis de tempo (recência até 1T16)
+dbGetQuery(con, "
+  SELECT tris_sem_contratar_1T16, COUNT(*) AS clientes
+  FROM base_modelagem
+  GROUP BY 1 ORDER BY 1
+") |> mutate(pct = fmt_pct(clientes / sum(clientes), 2)) |> tab()
+
+```
+
+# Auditoria por cliente (quero ver se tinha 1 produto, contratou 1 no meio do trimestre e cancelou o anterior )
+```{r auditoria}
+# Busca 1 cliente 
+caso_borda <- dbGetQuery(con, "
+  SELECT *
+  FROM base_modelagem
+  WHERE ncodpers = 98012
+")
+
+caso_borda |> tab()
+
+Puxa o cliente na tabela original para conferir no olho
+id_teste <- caso_borda$ncodpers[1]
+
+dbGetQuery(con, sprintf("
+  SELECT fecha_dato, age, renta, segmento, ind_actividad_cliente,
+         (%s) AS soma_prods_mes
+  FROM treino
+  WHERE ncodpers = %s
+  ORDER BY fecha_dato
+", paste0("COALESCE(", prods, ", 0)", collapse = " + "), id_teste)) |> tab()
+
+```
+
+## Valores Ausentes
+```{r nulos}
+dbGetQuery(con, "
+  SELECT
+    COUNT(*) AS n,
+    SUM(CASE WHEN age IS NULL OR age < 14 OR age > 100 THEN 1 ELSE 0 END) AS age_invalida,
+    SUM(CASE WHEN renta IS NULL THEN 1 ELSE 0 END) AS renta_na,
+    SUM(CASE WHEN segmento IS NULL THEN 1 ELSE 0 END) AS segmento_na,
+    SUM(CASE WHEN antiguedad IS NULL OR antiguedad < 0 THEN 1 ELSE 0 END) AS antiguedad_invalida,
+    SUM(CASE WHEN canal_entrada IS NULL THEN 1 ELSE 0 END) AS canal_na
+  FROM base_modelagem
+") |> tab()
+
+
+```
+
