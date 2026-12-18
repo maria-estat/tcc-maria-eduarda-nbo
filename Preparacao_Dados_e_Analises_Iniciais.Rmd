@@ -112,168 +112,582 @@ if (!dbExistsTable(con, "treino")) {
 cols <- dbGetQuery(con, "DESCRIBE treino")$column_name
 ```
 
-## Preparação da Base para Modelagem 
-```{r base-modelagem}
-if (!dbExistsTable(con, "base_modelagem")) {
+```{r diag-ingestao, eval = FALSE, include = FALSE}
+# Diagnósticos de ingestão (fora do relatório; mude eval = TRUE para rodar):
+# duplicatas de (ncodpers, fecha_dato) e valores que viraram NULL no TRY_CAST.
+# 1. Duplicatas cliente-mês (deve ser 0)
+dbGetQuery(con, "
+  SELECT COUNT(*) AS pares_duplicados
+  FROM (SELECT ncodpers, fecha_dato FROM treino GROUP BY 1, 2 HAVING COUNT(*) > 1)
+") |> tab()
 
-  expr_prods_atual <- paste(prods, collapse = ", ")
-  expr_lag_prods   <- paste0("LAG(COALESCE(", prods, ", 0)) OVER w AS l_", prods, collapse = ",\n        ")
-  expr_soma_entrou <- paste0("CASE WHEN COALESCE(", prods, ", 0) = 1 AND l_", prods, " = 0 THEN 1 ELSE 0 END", collapse = " + ")
-  expr_soma_saiu   <- paste0("CASE WHEN COALESCE(", prods, ", 0) = 0 AND l_", prods, " = 1 THEN 1 ELSE 0 END", collapse = " + ")
-  expr_total_ativo <- paste0("COALESCE(", prods, ", 0)", collapse = " + ")
+# 2. Perdas no TRY_CAST: bruto preenchido (não vazio, não 'NA') mas convertido = NULL
+cols_cast <- c(int_cols, prods)
+expr_perda <- paste0(
+  "SUM(CASE WHEN NULLIF(NULLIF(TRIM(CAST(", cols_cast, " AS VARCHAR)), 'NA'), '') IS NOT NULL ",
+  "AND TRY_CAST(TRIM(CAST(", cols_cast, " AS VARCHAR)) AS INTEGER) IS NULL THEN 1 ELSE 0 END) AS ",
+  cols_cast, collapse = ",\n  ")
+expr_perda <- paste0(expr_perda, ",
+  SUM(CASE WHEN NULLIF(NULLIF(TRIM(CAST(renta AS VARCHAR)), 'NA'), '') IS NOT NULL
+       AND TRY_CAST(TRIM(CAST(renta AS VARCHAR)) AS DOUBLE) IS NULL THEN 1 ELSE 0 END) AS renta,
+  SUM(CASE WHEN NULLIF(NULLIF(TRIM(CAST(fecha_alta AS VARCHAR)), 'NA'), '') IS NOT NULL
+       AND TRY_CAST(TRIM(CAST(fecha_alta AS VARCHAR)) AS DATE) IS NULL THEN 1 ELSE 0 END) AS fecha_alta")
 
-  query_modelagem <- sprintf("
-    CREATE TABLE base_modelagem AS
-    WITH 
-    mensal_mov AS (
-      SELECT
-        ncodpers, fecha_dato,
-        CAST(EXTRACT(quarter FROM fecha_dato) AS VARCHAR) || 'T' || RIGHT(CAST(EXTRACT(year FROM fecha_dato) AS VARCHAR), 2) AS tri_label,
-        (EXTRACT(year FROM fecha_dato) - 2015) * 4 + EXTRACT(quarter FROM fecha_dato) AS tri_idx,
-        age, sexo, renta, segmento, antiguedad, ind_actividad_cliente, canal_entrada, nomprov,
-        (%s) AS n_prods_mes,
-        LAG(fecha_dato) OVER w AS l_data,
-        %s,
-        %s
+perdas <- dbGetQuery(con, paste0("SELECT ", expr_perda, " FROM read_parquet('train.parquet')")) |>
+  pivot_longer(everything(), names_to = "coluna", values_to = "perdas_try_cast")
+perdas |> filter(perdas_try_cast > 0) |> tab()   # vazio = nenhuma perda
+
+# Se alguma coluna tiver perda, listar os valores brutos que viraram NULL
+for (cc in perdas$coluna[perdas$perdas_try_cast > 0]) {
+  tipo <- if (cc == "renta") "DOUBLE" else if (cc == "fecha_alta") "DATE" else "INTEGER"
+  print(dbGetQuery(con, sprintf("
+    SELECT CAST(%1$s AS VARCHAR) AS valor_bruto, COUNT(*) AS n
+    FROM read_parquet('train.parquet')
+    WHERE NULLIF(NULLIF(TRIM(CAST(%1$s AS VARCHAR)), 'NA'), '') IS NOT NULL
+      AND TRY_CAST(TRIM(CAST(%1$s AS VARCHAR)) AS %2$s) IS NULL
+    GROUP BY 1 ORDER BY 2 DESC LIMIT 20", cc, tipo)) |> mutate(coluna = cc))
+}
+```
+
+# Processamento dos Dados
+
+## Trimestres e parâmetros
+
+Os eventos são observados mês a mês e depois **somados por trimestre**, porque
+há poucas aquisições em cada mês. A transição do mês `t-1` para o mês `t` conta
+no trimestre do mês `t` (ex.: mar/15 -> abr/15 conta no 2T15).
+
+| Trimestre | Meses | Uso |
+|---|---|---|
+| 1T15 | jan-mar/15 | só histórico (jan/15 é o 1º mês da base, então o 1T15 não tem as transições completas) |
+| 2T15 a 1T16 | abr/15 a mar/16 | treino |
+| 2T16 | abr-mai/16 | teste / alvo (só 2 meses na base) |
+
+Quando um dado muda dentro do trimestre, a foto do trimestre usa sempre a
+**última informação** (último mês observado no trimestre).
+
+```{r periodos}
+tri_lab    <- c("1T15", "2T15", "3T15", "4T15", "1T16", "2T16")
+tri_treino <- 2:5    # 2T15 a 1T16
+tri_ref    <- 5      # 1T16: foto de referência (perfil, posse atual, variáveis de tempo)
+tri_teste  <- 6      # 2T16: alvo
+data_ref   <- "2016-03-28"
+
+sql_tri_idx <- "((YEAR(fecha_dato) - 2015) * 4 + QUARTER(fecha_dato))"
+
+recriar <- FALSE   # TRUE para apagar e recriar 'mensal', 'trimestral' e 'base_modelagem_tri' após mudar a lógica
+if (recriar) {
+  for (t in c("base_modelagem_tri", "trimestral", "mensal")) dbExecute(con, paste("DROP TABLE IF EXISTS", t))
+}
+```
+
+## Tabela auxiliar `mensal` (passo intermediário)
+
+```{r mensal}
+cur <- dic_prod$curto
+
+if (!dbExistsTable(con, "mensal")) {
+  sel_b <- c(paste0(prods, " AS p_", cur),
+             paste0("LAG(", prods, ") OVER w AS l_", cur))
+  soma  <- function(cond) paste0("(", paste0("CASE WHEN ", cond, " THEN 1 ELSE 0 END", collapse = " + "), ")")
+
+  sql_mensal <- paste0("
+    CREATE TABLE mensal AS
+    WITH b AS (
+      SELECT ncodpers, fecha_dato, ind_actividad_cliente,
+             LAG(fecha_dato) OVER w AS l_data,
+             ", paste(sel_b, collapse = ",\n             "), "
       FROM treino
       WINDOW w AS (PARTITION BY ncodpers ORDER BY fecha_dato)
     ),
-    mensal_eventos AS (
-      SELECT
-        ncodpers, fecha_dato, tri_label, tri_idx,
-        age, sexo, renta, segmento, antiguedad, ind_actividad_cliente, canal_entrada, nomprov,
-        n_prods_mes,
-        CASE WHEN l_data IS NOT NULL AND DATEDIFF('month', l_data, fecha_dato) = 1 THEN (%s) ELSE 0 END AS qtd_contratados_mes,
-        CASE WHEN l_data IS NOT NULL AND DATEDIFF('month', l_data, fecha_dato) = 1 THEN (%s) ELSE 0 END AS qtd_cancelados_mes
-      FROM mensal_mov
-    ),
-    trimestral AS (
-      SELECT
-        ncodpers, tri_label, tri_idx,
-        MAX(CASE WHEN qtd_contratados_mes > 0 THEN 1 ELSE 0 END) AS contratou_tri,
-        MAX(CASE WHEN qtd_cancelados_mes > 0 THEN 1 ELSE 0 END) AS cancelou_tri,
-        ARG_MAX(n_prods_mes, fecha_dato) AS n_prods_fim_tri,
-        ARG_MAX(ind_actividad_cliente, fecha_dato) AS ativo_fim_tri
-      FROM mensal_eventos
-      GROUP BY 1, 2, 3
-    ),
-    perfil_recente AS (
-      SELECT
-        ncodpers,
-        ARG_MAX(age, fecha_dato) FILTER (WHERE age IS NOT NULL) AS age,
-        ARG_MAX(sexo, fecha_dato) FILTER (WHERE sexo IS NOT NULL) AS sexo,
-        ARG_MAX(renta, fecha_dato) FILTER (WHERE renta IS NOT NULL) AS renta,
-        ARG_MAX(segmento, fecha_dato) FILTER (WHERE segmento IS NOT NULL) AS segmento,
-        ARG_MAX(antiguedad, fecha_dato) FILTER (WHERE antiguedad IS NOT NULL) AS antiguedad,
-        ARG_MAX(canal_entrada, fecha_dato) FILTER (WHERE canal_entrada IS NOT NULL) AS canal_entrada,
-        ARG_MAX(nomprov, fecha_dato) FILTER (WHERE nomprov IS NOT NULL) AS nomprov
-      FROM treino
-      WHERE fecha_dato <= '2016-03-31'
-      GROUP BY 1
+    c AS (
+      SELECT *, COALESCE(DATEDIFF('month', l_data, fecha_dato) = 1, FALSE) AS consec
+      FROM b
     )
-    SELECT
-      p.*,
-      COALESCE(MAX(CASE WHEN t.tri_label = '2T15' THEN t.contratou_tri END), 0) AS contratou_2T15,
-      COALESCE(MAX(CASE WHEN t.tri_label = '3T15' THEN t.contratou_tri END), 0) AS contratou_3T15,
-      COALESCE(MAX(CASE WHEN t.tri_label = '4T15' THEN t.contratou_tri END), 0) AS contratou_4T15,
-      COALESCE(MAX(CASE WHEN t.tri_label = '1T16' THEN t.contratou_tri END), 0) AS contratou_1T16,
-      COALESCE(MAX(CASE WHEN t.tri_label = '2T16' THEN t.contratou_tri END), 0) AS contratou_2T16,
-      COALESCE(MAX(CASE WHEN t.tri_label = '2T15' THEN t.cancelou_tri END), 0) AS cancelou_2T15,
-      COALESCE(MAX(CASE WHEN t.tri_label = '3T15' THEN t.cancelou_tri END), 0) AS cancelou_3T15,
-      COALESCE(MAX(CASE WHEN t.tri_label = '4T15' THEN t.cancelou_tri END), 0) AS cancelou_4T15,
-      COALESCE(MAX(CASE WHEN t.tri_label = '1T16' THEN t.cancelou_tri END), 0) AS cancelou_1T16,
-      COALESCE(MAX(CASE WHEN t.tri_label = '2T16' THEN t.cancelou_tri END), 0) AS cancelou_2T16,
-      COALESCE(MAX(CASE WHEN t.tri_label = '1T15' THEN t.n_prods_fim_tri END), 0) AS qtd_prods_1T15,
-      COALESCE(MAX(CASE WHEN t.tri_label = '2T15' THEN t.n_prods_fim_tri END), 0) AS qtd_prods_2T15,
-      COALESCE(MAX(CASE WHEN t.tri_label = '3T15' THEN t.n_prods_fim_tri END), 0) AS qtd_prods_3T15,
-      COALESCE(MAX(CASE WHEN t.tri_label = '4T15' THEN t.n_prods_fim_tri END), 0) AS qtd_prods_4T15,
-      COALESCE(MAX(CASE WHEN t.tri_label = '1T16' THEN t.n_prods_fim_tri END), 0) AS qtd_prods_1T16,
-      COALESCE(5 - MAX(CASE WHEN t.tri_idx <= 5 AND t.contratou_tri = 1 THEN t.tri_idx END), 99) AS tris_sem_contratar_1T16,
-      COALESCE(5 - MAX(CASE WHEN t.tri_idx <= 5 AND t.cancelou_tri = 1 THEN t.tri_idx END), 99) AS tris_sem_cancelar_1T16,
-      COALESCE(5 - MAX(CASE WHEN t.tri_idx <= 5 AND t.n_prods_fim_tri > 0 THEN t.tri_idx END), 99) AS tris_sem_possuir_prod_1T16,
-      COALESCE(5 - MAX(CASE WHEN t.tri_idx <= 5 AND t.ativo_fim_tri = 1 THEN t.tri_idx END), 99) AS tris_inativo_1T16
-    FROM perfil_recente p
-    LEFT JOIN trimestral t ON p.ncodpers = t.ncodpers
-    GROUP BY p.ncodpers, p.age, p.sexo, p.renta, p.segmento, p.antiguedad, p.canal_entrada, p.nomprov
-  ", expr_total_ativo, expr_prods_atual, expr_lag_prods, expr_soma_entrou, expr_soma_saiu)
-
-  dbExecute(con, query_modelagem)
+    SELECT ncodpers, fecha_dato, ind_actividad_cliente, consec,
+      ", paste0("p_", cur, collapse = ", "), ",
+      ", paste0("CASE WHEN consec AND l_", cur, " = 0 THEN 1 ELSE 0 END AS eleg_", cur, collapse = ",\n      "), ",
+      ", paste0("CASE WHEN consec AND l_", cur, " = 0 AND p_", cur, " = 1 THEN 1 ELSE 0 END AS ent_", cur, collapse = ",\n      "), ",
+      ", paste0("CASE WHEN consec AND l_", cur, " = 1 AND p_", cur, " = 0 THEN 1 ELSE 0 END AS sai_", cur, collapse = ",\n      "), ",
+      (", paste0("COALESCE(p_", cur, ", 0)", collapse = " + "), ") AS n_prods,
+      ", soma(paste0("consec AND l_", cur, " = 0 AND p_", cur, " = 1")), " AS n_ent,
+      ", soma(paste0("consec AND l_", cur, " = 1 AND p_", cur, " = 0")), " AS n_sai
+    FROM c")
+  invisible(dbExecute(con, sql_mensal))
 }
 
-dbGetQuery(con, "SELECT COUNT(*) AS total_clientes FROM base_modelagem") |> tab()
-
+# Validação: o texto abaixo descreve exatamente estas colunas (o Knit para se não existirem)
+col_mensal <- dbGetQuery(con, "DESCRIBE mensal")$column_name
+n_mensal   <- dbGetQuery(con, "SELECT COUNT(*) AS n FROM mensal")$n
+stopifnot(all(c(paste0(c("p_", "eleg_", "ent_", "sai_"), rep(cur, each = 4)),
+                "consec", "n_prods", "n_ent", "n_sai") %in% col_mensal))
+# NULL de posse só ocorre em folha de pagamento e pensões (base para a frase sobre NA -> 1)
+nul_mensal <- dbGetQuery(con, paste0("SELECT ", paste0("SUM(CASE WHEN p_", cur, " IS NULL THEN 1 ELSE 0 END) AS ", cur, collapse = ", "), " FROM mensal")) |> unlist()
+stopifnot(setequal(names(nul_mensal)[nul_mensal > 0], c("nomina", "nom_pens")))
 ```
 
-## Verificações Após Transformações
-# Checagens de lógica
-``` {r validacoes}
+A `mensal` **não entra na base de modelagem**. Ela existe só para comparar cada mês com
+o mês anterior do mesmo cliente e encontrar as transições, que depois são somadas por
+trimestre na tabela `trimestral` (seção seguinte). Tem `r fmt_n(n_mensal)` linhas
+(uma por cliente-mês) e `r length(col_mensal)` colunas: `ncodpers`, `fecha_dato`,
+`ind_actividad_cliente`, `consec` e, para cada um dos 24 produtos (o sufixo é o código
+curto do produto, ex.: `cco` = conta corrente, `recibo` = débito direto):
+
+* `p_cco`, `p_recibo`, ...: tem o produto no mês (fica `NULL` quando o dado é ausente);
+* `eleg_cco`, ...: 1 se o mês anterior é **consecutivo** e o cliente não tinha o produto nele;
+* `ent_cco`, ...: 1 na transição `0 -> 1` (contratou);
+* `sai_cco`, ...: 1 na transição `1 -> 0` (deixou de ter);
+* `n_prods`, `n_ent`, `n_sai`: totais do mês.
+
+Primeira aparição do cliente e meses depois de uma lacuna não geram evento
+(`consec` = falso). `NULL` em `t-1` ou `t` também não gera evento, para evitar
+uma falsa contratação `NA -> 1`. Na base, só folha de pagamento e pensões têm
+posse `NULL` (`r fmt_n(nul_mensal[["nomina"]])` cliente-meses cada).
+
+## Tabela trimestral (uma linha por cliente e trimestre)
+
+```{r trimestral}
+if (!dbExistsTable(con, "trimestral")) {
+  sql_tri <- paste0("
+    CREATE TABLE trimestral AS
+    SELECT ncodpers, ", sql_tri_idx, " AS tri_idx,
+      CAST(QUARTER(MIN(fecha_dato)) AS VARCHAR) || 'T' || RIGHT(CAST(YEAR(MIN(fecha_dato)) AS VARCHAR), 2) AS tri,
+      COUNT(*) AS meses_no_tri,
+      MAX(CASE WHEN consec THEN 1 ELSE 0 END) AS observavel,
+      ", paste0("MAX(eleg_", cur, ") AS eleg_", cur, collapse = ", "), ",
+      ", paste0("MAX(ent_", cur, ") AS contratou_", cur, collapse = ", "), ",
+      ", paste0("MAX(sai_", cur, ") AS deixou_", cur, collapse = ", "), ",
+      ", paste0("COALESCE(MAX(p_", cur, "), 0) AS usou_", cur, collapse = ", "), ",
+      ", paste0("ARG_MAX(p_", cur, ", fecha_dato) FILTER (WHERE p_", cur, " IS NOT NULL) AS posse_", cur, collapse = ", "), ",
+      (", paste0("MAX(ent_", cur, ")", collapse = " + "), ") AS qtd_contratou,
+      (", paste0("MAX(sai_", cur, ")", collapse = " + "), ") AS qtd_deixou,
+      ARG_MAX(n_prods, fecha_dato) AS n_prods_fim,
+      ARG_MAX(ind_actividad_cliente, fecha_dato) FILTER (WHERE ind_actividad_cliente IS NOT NULL) AS ativo_fim
+    FROM mensal GROUP BY 1, 2")
+  invisible(dbExecute(con, sql_tri))
+}
+
+# Validações da tabela trimestral (o Knit para se alguma falhar)
+col_tri <- dbGetQuery(con, "DESCRIBE trimestral")$column_name
+n_tri   <- dbGetQuery(con, "SELECT COUNT(*) AS n FROM trimestral")$n
+stopifnot(all(c(paste0(c("eleg_", "contratou_", "deixou_", "usou_", "posse_"), rep(cur, each = 5)),
+                "tri", "tri_idx", "meses_no_tri", "observavel", "qtd_contratou", "qtd_deixou",
+                "n_prods_fim", "ativo_fim") %in% col_tri))
+# a) cada transição mensal cai em exatamente um trimestre: soma por trimestre = nº de pares
+#    (cliente, produto) com transição no trimestre, contado direto da mensal
+conf <- dbGetQuery(con, paste0("
+  WITH m AS (SELECT ncodpers, ", sql_tri_idx, " AS tri_idx, ",
+    paste0("MAX(ent_", cur, ") AS e_", cur, ", MAX(sai_", cur, ") AS s_", cur, collapse = ", "), "
+    FROM mensal GROUP BY 1, 2)
+  SELECT (SELECT SUM(qtd_contratou) FROM trimestral) AS tri_ent, SUM(", paste0("e_", cur, collapse = " + "), ") AS men_ent,
+         (SELECT SUM(qtd_deixou) FROM trimestral) AS tri_sai, SUM(", paste0("s_", cur, collapse = " + "), ") AS men_sai
+  FROM m"))
+stopifnot(conf$tri_ent == conf$men_ent, conf$tri_sai == conf$men_sai)
+# b) jan/15 não tem transição (é o 1º mês), por isso o 1T15 fica incompleto
+stopifnot(dbGetQuery(con, "SELECT SUM(n_ent + n_sai) AS n FROM mensal WHERE fecha_dato < DATE '2015-02-01'")$n == 0)
+# c) o trimestre tem de 1 a 3 meses; posse no fim do trimestre só fica NULL em folha e pensões,
+#    quando o dado está ausente no trimestre inteiro
+stopifnot(dbGetQuery(con, "SELECT COUNT(*) AS n FROM trimestral WHERE meses_no_tri NOT BETWEEN 1 AND 3")$n == 0)
+nul_tri <- dbGetQuery(con, paste0("SELECT ", paste0("SUM(CASE WHEN posse_", cur, " IS NULL THEN 1 ELSE 0 END) AS ", cur, collapse = ", "), " FROM trimestral")) |> unlist()
+stopifnot(setequal(names(nul_tri)[nul_tri > 0], c("nomina", "nom_pens")))
+```
+
+Tem `r fmt_n(n_tri)` linhas (cliente-trimestre) e `r length(col_tri)` colunas:
+`ncodpers`, `tri` (ex.: `2T15`), `tri_idx` (1 = 1T15 ... 6 = 2T16), `meses_no_tri`
+e, para cada produto (ex.: `cco`):
+
+* `contratou_cco = 1` se houve transição `0 -> 1` em algum mês do trimestre;
+* `deixou_cco = 1` se houve transição `1 -> 0` em algum mês do trimestre;
+* `usou_cco = 1` se o cliente teve o produto em pelo menos um mês do trimestre;
+* `posse_cco`: tem o produto no fim do trimestre (última informação não nula do trimestre).
+  Só fica `NULL` em folha de pagamento e pensões, quando o dado falta no trimestre inteiro
+  (`r fmt_n(nul_tri[["nomina"]])` cliente-trimestres, todos no 1T15 e 2T15; na base de modelagem não há nenhum);
+* `eleg_cco = 1` se em algum mês do trimestre ele podia contratar (não tinha no mês anterior).
+
+Totais do trimestre: `qtd_contratou` e `qtd_deixou` (nº de produtos diferentes
+contratados / deixados), `n_prods_fim` e `ativo_fim` (último mês do trimestre).
+`observavel = 1` se o cliente tem pelo menos um mês no trimestre com o mês anterior
+consecutivo (senão não há como ver transição).
+
+Por ser por produto, os casos que a soma de produtos esconde aparecem:
+
+* tinha 1 produto, contratou outro no meio do trimestre e deixou o anterior:
+  termina com 1 produto, mas fica `qtd_contratou = 1` **e** `qtd_deixou = 1`;
+* tinha 0, contratou um produto no meio do trimestre e deixou de ter:
+  termina com 0, mas também fica `contratou_x = 1` e `deixou_x = 1`.
+
+```{r trimestral-resumo}
+mesmo_prod <-paste0("contratou_", cur, " * deixou_", cur, collapse = " + ")
+dbGetQuery(con, paste0("
+  SELECT tri, COUNT(*) AS clientes, SUM(observavel) AS observaveis,
+    SUM(CASE WHEN qtd_contratou > 0 THEN 1 ELSE 0 END) AS clientes_contrataram,
+    SUM(qtd_contratou) AS produtos_contratados,
+    SUM(CASE WHEN qtd_deixou > 0 THEN 1 ELSE 0 END) AS clientes_deixaram,
+    SUM(qtd_deixou) AS produtos_deixados,
+    SUM(CASE WHEN qtd_contratou > 0 AND qtd_deixou > 0 THEN 1 ELSE 0 END) AS contratou_e_deixou_no_tri,
+    SUM(CASE WHEN (", mesmo_prod, ") > 0 THEN 1 ELSE 0 END) AS contratou_e_deixou_o_mesmo_produto
+  FROM trimestral GROUP BY tri, tri_idx ORDER BY tri_idx")) |>
+  mutate(taxa_contratou = fmt_pct(clientes_contrataram / observaveis, 2), .after = clientes_contrataram) |>
+  tab() |> scroll_box(width = "100%")
+```
+
+O 1T15 só tem as transições de jan->fev e fev->mar, e o 2T16 só tem abr e mai, por isso
+esses dois trimestres têm menos eventos.
+
+## Descritiva por produto (treino x teste)
+
+Taxa de contratação do produto = soma de `contratou_cco` / soma de `eleg_cco` na `trimestral`,
+isto é, cliente-trimestres em que contratou / cliente-trimestres em que podia contratar.
+
+```{r descritiva-periodo}
+descr_produto <- function(idx) {
+  expr <- c(paste0("SUM(eleg_", cur, ") AS eleg__", cur),
+            paste0("SUM(contratou_", cur, ") AS ent__", cur),
+            paste0("SUM(deixou_", cur, ") AS sai__", cur))
+  dbGetQuery(con, sprintf("SELECT %s FROM trimestral WHERE tri_idx IN (%s)",
+                          paste(expr, collapse = ", "), paste(idx, collapse = ", "))) |>
+    pivot_longer(everything(), names_to = c(".value", "curto"), names_sep = "__") |>
+    left_join(dic_prod |> select(curto, produto = nome), by = "curto") |>
+    transmute(produto, elegiveis_cliente_tri = eleg, contratou = ent,
+              taxa_contratacao = ent / eleg, deixou = sai) |>
+    arrange(desc(contratou))
+}
+
+d_treino <- descr_produto(tri_treino)
+d_teste  <- descr_produto(tri_teste)
+```
+
+### Top 10 produtos: treino (2T15 a 1T16)
+
+```{r descr-treino}
+d_treino |> slice_head(n = 10) |> mutate(taxa_contratacao = fmt_pct(taxa_contratacao, 3)) |> tab()
+```
+
+### Top 10 produtos: teste (2T16)
+
+```{r descr-teste}
+d_teste |> slice_head(n = 10) |> mutate(taxa_contratacao = fmt_pct(taxa_contratacao, 3)) |> tab()
+```
+
+## Clientes que não contratam nenhum produto
+
+`pct_nao_contrataram` considera só quem é observável em pelo menos um trimestre do período
+(`clientes_no_periodo` menos `sem_transicao_observavel`). A segunda tabela conta, entre os
+observáveis, em quantos dos 4 trimestres de treino o cliente contratou algum produto.
+
+```{r sem-contratacao}
+resumo_clientes <- function(idx, rotulo) {
+  dbGetQuery(con, sprintf("
+    WITH cli AS (
+      SELECT ncodpers, MAX(observavel) AS observavel,
+             SUM(CASE WHEN qtd_contratou > 0 THEN 1 ELSE 0 END) AS tris_com_contratacao,
+             SUM(CASE WHEN qtd_deixou > 0 THEN 1 ELSE 0 END) AS tris_com_saida
+      FROM trimestral WHERE tri_idx IN (%s) GROUP BY 1)
+    SELECT
+      COUNT(*) AS clientes_no_periodo,
+      SUM(1 - observavel) AS sem_transicao_observavel,
+      SUM(CASE WHEN observavel = 1 AND tris_com_contratacao = 0 THEN 1 ELSE 0 END) AS nao_contrataram_nada,
+      SUM(CASE WHEN tris_com_contratacao >= 1 THEN 1 ELSE 0 END) AS contrataram_em_algum_tri,
+      SUM(CASE WHEN observavel = 1 AND tris_com_saida = 0 THEN 1 ELSE 0 END) AS nao_deixaram_nada,
+      SUM(CASE WHEN tris_com_saida >= 1 THEN 1 ELSE 0 END) AS deixaram_em_algum_tri
+    FROM cli", paste(idx, collapse = ", "))) |>
+    mutate(periodo = rotulo, .before = 1,
+           pct_nao_contrataram = fmt_pct(nao_contrataram_nada / (clientes_no_periodo - sem_transicao_observavel), 2))
+}
+
+bind_rows(resumo_clientes(tri_treino, "Treino (2T15-1T16)"),
+          resumo_clientes(tri_teste,  "Teste (2T16)")) |> tab() |> scroll_box(width = "100%")
+
+# Em quantos dos 4 trimestres de treino o cliente contratou algum produto
+dbGetQuery(con, sprintf("
+  SELECT tris_com_contratacao, COUNT(*) AS clientes
+  FROM (SELECT ncodpers, SUM(CASE WHEN qtd_contratou > 0 THEN 1 ELSE 0 END) AS tris_com_contratacao
+        FROM trimestral WHERE tri_idx IN (%s) AND observavel = 1 GROUP BY 1)
+  GROUP BY 1 ORDER BY 1", paste(tri_treino, collapse = ", "))) |>
+  mutate(pct = fmt_pct(clientes / sum(clientes), 2)) |> tab()
+```
+
+## Base de modelagem: 1 linha por cliente
+
+```{r base-modelagem}
+if (!dbExistsTable(con, "base_modelagem_tri")) {
+  perfil_cols <- c("age", "sexo", "renta", "segmento", "antiguedad", "canal_entrada",
+                   "nomprov", "ind_empleado", "tiprel_1mes", "indrel_1mes", "indext", "indresi")
+  ref <- sprintf("DATE '%s'", data_ref)
+  tq  <- function(cond) sprintf("%d - MAX(tri_idx) FILTER (WHERE tri_idx <= %d AND %s)", tri_ref, tri_ref, cond)
+  flag_tri <- function(cond, nome, idx) paste0(
+    "MAX(CASE WHEN tri_idx = ", idx, " AND observavel = 1 THEN CASE WHEN ", cond, " THEN 1 ELSE 0 END END) AS ",
+    nome, "_", tri_lab[idx], collapse = ",\n        ")
+  t6 <- function(expr, nome) paste0("MAX(CASE WHEN tri_idx = ", tri_teste, " THEN ", expr, " END) AS ", nome, collapse = ",\n        ")
+
+  sql_base <- paste0("
+    CREATE TABLE base_modelagem_tri AS
+    WITH
+    pop AS (SELECT DISTINCT ncodpers FROM treino WHERE fecha_dato = ", ref, "),
+    perfil AS (
+      SELECT ncodpers,
+        ", paste0("ARG_MAX(", perfil_cols, ", fecha_dato) FILTER (WHERE ", perfil_cols, " IS NOT NULL) AS ",
+                  perfil_cols, collapse = ",\n        "), "
+      FROM treino WHERE fecha_dato <= ", ref, " GROUP BY 1),
+    hist AS (
+      SELECT ncodpers,
+        ", flag_tri("qtd_contratou > 0", "contratou", tri_treino), ",
+        ", flag_tri("qtd_deixou > 0", "deixou", tri_treino), ",
+        ", paste0("MAX(CASE WHEN tri_idx = ", 1:tri_ref, " THEN n_prods_fim END) AS qtd_prods_", tri_lab[1:tri_ref], collapse = ",\n        "), ",
+        MAX(CASE WHEN tri_idx = ", tri_ref, " THEN ativo_fim END) AS ativo_1T16,
+        ", paste0("MAX(CASE WHEN tri_idx = ", tri_ref, " THEN posse_", cur, " END) AS posse_", cur, collapse = ", "), ",
+        ", tq("qtd_contratou > 0"), " AS tris_sem_contratar,
+        ", tq("qtd_deixou > 0"), " AS tris_sem_deixar,
+        ", tq("n_prods_fim > 0"), " AS tris_sem_ter_produto,
+        ", tq("ativo_fim = 1"), " AS tris_sem_atividade,
+        ", paste0(tq(paste0("usou_", cur, " = 1")), " AS tris_sem_usar_", cur, collapse = ",\n        "), ",
+        ", paste0(tq(paste0("contratou_", cur, " = 1")), " AS tris_sem_contratar_", cur, collapse = ",\n        "), ",
+        ", t6("observavel", "zz_obs"), ",
+        ", t6("CASE WHEN qtd_contratou > 0 THEN 1 ELSE 0 END", "zz_contratou"), ",
+        ", t6("CASE WHEN qtd_deixou > 0 THEN 1 ELSE 0 END", "zz_deixou"), ",
+        ", t6(paste0("contratou_", cur), paste0("zz_alvo_", cur)), "
+      FROM trimestral GROUP BY 1)
+    SELECT
+      pop.ncodpers,
+      ", paste0("perfil.", perfil_cols, collapse = ", "), ",
+      hist.* EXCLUDE (ncodpers, zz_obs, zz_contratou, zz_deixou, ", paste0("zz_alvo_", cur, collapse = ", "), "),
+      COALESCE(hist.zz_obs, 0) AS obs_2T16,
+      CASE WHEN hist.zz_obs = 1 THEN hist.zz_contratou END AS contratou_2T16,
+      CASE WHEN hist.zz_obs = 1 THEN hist.zz_deixou END AS deixou_2T16,
+      ", paste0("CASE WHEN hist.zz_obs = 1 THEN hist.zz_alvo_", cur, " END AS alvo_", cur, collapse = ",\n      "), "
+    FROM pop
+    LEFT JOIN perfil USING (ncodpers)
+    LEFT JOIN hist   USING (ncodpers)")
+  invisible(dbExecute(con, sql_base))
+}
+
+dbGetQuery(con, "
+  SELECT COUNT(*) AS clientes, SUM(obs_2T16) AS observados_no_2T16,
+         AVG(contratou_2T16) AS taxa_contratou_2T16
+  FROM base_modelagem_tri") |> mutate(taxa_contratou_2T16 = fmt_pct(taxa_contratou_2T16, 2)) |> tab()
+
+# Validações da base (o Knit para se alguma falhar)
+col_base <- dbGetQuery(con, "DESCRIBE base_modelagem_tri")$column_name
+tl <- tri_lab
+stopifnot(all(c(paste0("contratou_", tl[2:6]), paste0("deixou_", tl[2:6]), paste0("qtd_prods_", tl[1:5]),
+                "ativo_1T16", "obs_2T16", "tris_sem_contratar", "tris_sem_deixar", "tris_sem_ter_produto",
+                "tris_sem_atividade",
+                paste0(c("posse_", "tris_sem_usar_", "tris_sem_contratar_", "alvo_"), rep(cur, each = 4))) %in% col_base))
+# NULL nas flags = cliente não observável no trimestre; NULL em qtd_prods = cliente fora da base no trimestre
+nulos_base <- dbGetQuery(con, paste0("
+  SELECT ", paste0(
+    "SUM(CASE WHEN (b.contratou_", tl[2:5], " IS NULL) <> (COALESCE(t", 2:5, ".observavel, 0) = 0) THEN 1 ELSE 0 END) + ",
+    "SUM(CASE WHEN (b.qtd_prods_", tl[2:5], " IS NULL) <> (t", 2:5, ".ncodpers IS NULL) THEN 1 ELSE 0 END)", collapse = " + "), " AS erros,
+    SUM(CASE WHEN b.contratou_2T15 IS NULL THEN 1 ELSE 0 END) AS flag_null_2T15,
+    SUM(CASE WHEN b.qtd_prods_2T15 IS NULL THEN 1 ELSE 0 END) AS qtd_null_2T15,
+    SUM(CASE WHEN (b.contratou_2T16 IS NULL) <> (b.obs_2T16 = 0) THEN 1 ELSE 0 END) AS erros_alvo,
+    SUM(CASE WHEN ", paste0("b.posse_", cur, " IS NULL", collapse = " OR "), " THEN 1 ELSE 0 END) AS posse_null
+  FROM base_modelagem_tri b ",
+  paste0("LEFT JOIN trimestral t", 2:5, " ON t", 2:5, ".ncodpers = b.ncodpers AND t", 2:5, ".tri_idx = ", 2:5, collapse = " ")))
+stopifnot(nulos_base$erros == 0, nulos_base$erros_alvo == 0, nulos_base$posse_null == 0)
+```
+
+A tabela `base_modelagem_tri` tem `r fmt_n(nrow_base <- dbGetQuery(con, "SELECT COUNT(*) AS n FROM base_modelagem_tri")$n)`
+linhas (uma por cliente) e `r length(col_base)` colunas. A `base_modelagem` antiga do Rmd
+original continua no banco, sem alteração. Os nomes abaixo são os nomes reais das colunas;
+`cco` é o exemplo de produto, e cada coluna por produto existe para os 24 produtos.
+
+* **População:** clientes presentes em mar/16 (fim do 1T16).
+* **Perfil** (última informação não nula até mar/16): `age`, `sexo`, `renta`, `segmento`,
+  `antiguedad`, `canal_entrada`, `nomprov`, `ind_empleado`, `tiprel_1mes`, `indrel_1mes`,
+  `indext`, `indresi`.
+* **Histórico por trimestre:**
+  * `contratou_2T15` a `contratou_1T16`: contratou algum produto no trimestre (0/1);
+  * `deixou_2T15` a `deixou_1T16`: deixou de ter algum produto no trimestre (0/1);
+  * essas flags ficam `NULL` quando o cliente não era observável no trimestre
+    (ex.: `r fmt_n(nulos_base$flag_null_2T15)` clientes no 2T15);
+  * `qtd_prods_1T15` a `qtd_prods_1T16`: nº de produtos no fim do trimestre; fica `NULL`
+    quando o cliente não estava na base no trimestre (ex.: `r fmt_n(nulos_base$qtd_null_2T15)` no 2T15).
+* **Foto do 1T16:** `posse_cco` (tem o produto em mar/16; define quem é elegível para
+  contratar), `ativo_1T16`.
+* **Variáveis de tempo, em trimestres, contadas até o 1T16** (0 = aconteceu no próprio 1T16;
+  `NULL` = não aconteceu desde o 1T15):
+  * `tris_sem_contratar`: trimestres desde a última vez que contratou algum produto;
+  * `tris_sem_deixar`: trimestres desde a última vez que deixou de ter algum produto;
+  * `tris_sem_ter_produto`: trimestres desde o último fim de trimestre em que tinha algum produto;
+  * `tris_sem_atividade`: trimestres desde o último fim de trimestre em que estava ativo;
+  * `tris_sem_usar_cco`: trimestres desde o último trimestre em que teve o produto (0 = teve em algum mês do 1T16);
+  * `tris_sem_contratar_cco`: trimestres desde a última vez que contratou o produto.
+  * Antes do GLM/GAM, transformar em faixas com a categoria "nunca", em vez de um código como 99.
+* **Alvo (2T16):** `obs_2T16`, `contratou_2T16`, `deixou_2T16` e, por produto, `alvo_cco`
+  (contratou o produto no 2T16). Os alvos ficam `NULL` quando `obs_2T16 = 0`.
+
+## Verificações após transformações
+
+```{r validacoes}
 # 1. Unicidade (deve retornar 0 duplicados)
 dbGetQuery(con, "
-  SELECT COUNT(*) AS total_linhas,
-         COUNT(DISTINCT ncodpers) AS clientes_unicos,
+  SELECT COUNT(*) AS total_linhas, COUNT(DISTINCT ncodpers) AS clientes_unicos,
          COUNT(*) - COUNT(DISTINCT ncodpers) AS duplicados
-  FROM base_modelagem
-") |> tab()
+  FROM base_modelagem_tri") |> tab()
 
-# 2. Distribuição das flags por trimestre (confere desbalanceamento e se há variação)
+# 2. Taxas das flags por trimestre (confere se há variação e o desbalanceamento)
+dbGetQuery(con, paste0("SELECT ",
+  paste0("AVG(contratou_", tri_lab[c(tri_treino, tri_teste)], ") AS contratou_", tri_lab[c(tri_treino, tri_teste)], collapse = ", "), ", ",
+  paste0("AVG(deixou_", tri_lab[c(tri_treino, tri_teste)], ") AS deixou_", tri_lab[c(tri_treino, tri_teste)], collapse = ", "),
+  " FROM base_modelagem_tri")) |>
+  pivot_longer(everything(), names_to = c("evento", "tri"), names_sep = "_", values_to = "taxa") |>
+  pivot_wider(names_from = tri, values_from = taxa) |>
+  mutate(across(-evento, ~ fmt_pct(.x, 2))) |> tab()
+
+# 3. Consistências lógicas (todas devem ser 0)
+chk <- c(
+  "contratou no 1T16 <=> tris_sem_contratar = 0" =
+    "SUM(CASE WHEN (COALESCE(contratou_1T16, 0) = 1) <> (COALESCE(tris_sem_contratar, -1) = 0) THEN 1 ELSE 0 END)",
+  "deixou no 1T16 <=> tris_sem_deixar = 0" =
+    "SUM(CASE WHEN (COALESCE(deixou_1T16, 0) = 1) <> (COALESCE(tris_sem_deixar, -1) = 0) THEN 1 ELSE 0 END)",
+  "produtos no fim do 1T16 <=> tris_sem_ter_produto = 0" =
+    "SUM(CASE WHEN (qtd_prods_1T16 > 0) <> (COALESCE(tris_sem_ter_produto, -1) = 0) THEN 1 ELSE 0 END)",
+  "não observado no 2T16 => alvo NULL" =
+    "SUM(CASE WHEN obs_2T16 = 0 AND contratou_2T16 IS NOT NULL THEN 1 ELSE 0 END)",
+  setNames(paste0("SUM(CASE WHEN posse_", cur, " = 1 AND COALESCE(tris_sem_usar_", cur, ", -1) <> 0 THEN 1 ELSE 0 END)"),
+           paste("tem em mar/16 => tris_sem_usar = 0:", dic_prod$nome)),
+  setNames(paste0("SUM(CASE WHEN tris_sem_contratar_", cur, " < tris_sem_contratar THEN 1 ELSE 0 END)"),
+           paste("tris_sem_contratar do produto >= geral:", dic_prod$nome))
+)
+erros <- dbGetQuery(con, paste0("SELECT ", paste0(chk, " AS c", seq_along(chk), collapse = ", "), " FROM base_modelagem_tri"))
+res_chk <- tibble(checagem = names(chk), erros = unlist(erros)) |> filter(erros > 0)
+if (nrow(res_chk) == 0) cat("Todas as", length(chk), "checagens deram 0 erros.\n") else tab(res_chk)
+
+# 4. Casos que a soma de produtos esconde: contratou e deixou no trimestre e o total não mudou
 dbGetQuery(con, "
-  SELECT
-    AVG(contratou_2T15) AS taxa_cont_2T15,
-    AVG(contratou_3T15) AS taxa_cont_3T15,
-    AVG(contratou_4T15) AS taxa_cont_4T15,
-    AVG(contratou_1T16) AS taxa_cont_1T16,
-    AVG(contratou_2T16) AS taxa_cont_2T16_alvo,
-    AVG(cancelou_1T16)  AS taxa_canc_1T16,
-    AVG(cancelou_2T16)  AS taxa_canc_2T16
-  FROM base_modelagem
-") |> mutate(across(everything(), ~ fmt_pct(.x, 2))) |> tab()
+  SELECT tri,
+         SUM(CASE WHEN qtd_contratou > 0 AND qtd_deixou > 0 AND n_prods_fim = n_ant THEN 1 ELSE 0 END) AS trocou_sem_mudar_total,
+         SUM(CASE WHEN qtd_contratou > 0 AND n_prods_fim <= n_ant THEN 1 ELSE 0 END) AS contratou_mas_total_nao_subiu
+  FROM (SELECT *, LAG(n_prods_fim) OVER (PARTITION BY ncodpers ORDER BY tri_idx) AS n_ant FROM trimestral)
+  WHERE tri_idx >= 2 GROUP BY tri, tri_idx ORDER BY tri_idx") |> tab()
 
-# 3. Teste de consistência lógica (deve retornar 0 inconsistências)
-# - Se contratou_1T16 == 1, tris_sem_contratar_1T16 TEM que ser 0
-# - Se cancelou_1T16 == 1, tris_sem_cancelar_1T16 TEM que ser 0
-# - Se qtd_prods_1T16 > 0, tris_sem_possuir_prod_1T16 TEM que ser 0
+# 5. Distribuição da recência de contratação (NULL = não contratou desde o 1T15)
 dbGetQuery(con, "
-  SELECT
-    SUM(CASE WHEN contratou_1T16 = 1 AND tris_sem_contratar_1T16 != 0 THEN 1 ELSE 0 END) AS erro_recencia_cont,
-    SUM(CASE WHEN cancelou_1T16 = 1 AND tris_sem_cancelar_1T16 != 0 THEN 1 ELSE 0 END) AS erro_recencia_canc,
-    SUM(CASE WHEN qtd_prods_1T16 > 0 AND tris_sem_possuir_prod_1T16 != 0 THEN 1 ELSE 0 END) AS erro_recencia_posse
-  FROM base_modelagem
-") |> tab()
-
-# 4. Distribuição das variáveis de tempo (recência até 1T16)
-dbGetQuery(con, "
-  SELECT tris_sem_contratar_1T16, COUNT(*) AS clientes
-  FROM base_modelagem
-  GROUP BY 1 ORDER BY 1
-") |> mutate(pct = fmt_pct(clientes / sum(clientes), 2)) |> tab()
-
+  SELECT COALESCE(CAST(tris_sem_contratar AS VARCHAR), 'nunca') AS tris_sem_contratar, COUNT(*) AS clientes
+  FROM base_modelagem_tri GROUP BY 1 ORDER BY MIN(COALESCE(tris_sem_contratar, 999))") |>
+  mutate(pct = fmt_pct(clientes / sum(clientes), 2)) |> tab()
 ```
 
-# Auditoria por cliente (quero ver se tinha 1 produto, contratou 1 no meio do trimestre e cancelou o anterior )
-```{r auditoria}
-# Busca 1 cliente 
-caso_borda <- dbGetQuery(con, "
-  SELECT *
-  FROM base_modelagem
-  WHERE ncodpers = 98012
-")
+# Auditoria por cliente
 
-caso_borda |> tab()
+Objetivo: pegar **3 clientes** e conferir, para cada um, se a linha única da
+`base_modelagem_tri` bate com as linhas originais.
 
-Puxa o cliente na tabela original para conferir no olho
-id_teste <- caso_borda$ncodpers[1]
+Os 3 clientes são escolhidos automaticamente, um de cada tipo:
 
-dbGetQuery(con, sprintf("
-  SELECT fecha_dato, age, renta, segmento, ind_actividad_cliente,
-         (%s) AS soma_prods_mes
-  FROM treino
-  WHERE ncodpers = %s
-  ORDER BY fecha_dato
-", paste0("COALESCE(", prods, ", 0)", collapse = " + "), id_teste)) |> tab()
+1. **Trocou de produto no mesmo trimestre:** contratou um produto e deixou de ter outro, diferente, no mesmo trimestre;
+2. **Contratou no 2T16:** `contratou_2T16 = 1`;
+3. **Sem movimentação:** não contratou nem deixou nada do 1T15 ao 2T16 e tinha 2 ou mais produtos em mar/16.
 
+Para cada cliente aparecem três tabelas:
+
+* **Linhas originais:** uma linha por mês (perfil da `treino`; produtos, contratou e deixou
+  da `mensal`);
+* **Resumo por trimestre:** a tabela `trimestral` do cliente, com os meses somados;
+* **Linha na base de modelagem:** a linha única do cliente na `base_modelagem_tri`, em pé
+  (uma variável por linha). As variáveis por produto aparecem só para os produtos que o
+  cliente teve ou contratou em algum momento.
+
+```{r auditoria-escolha}
+ids_manual <- NULL   # para escolher outros clientes: ids_manual <- c(111, 222, 333)
+
+sel <- function(sql) dbGetQuery(con, sql)$ncodpers[1]
+ids_auditoria <- if (!is.null(ids_manual)) ids_manual else c(
+  "Trocou de produto no mesmo trimestre" = sel(sprintf("
+    SELECT MIN(t.ncodpers) AS ncodpers FROM trimestral t JOIN base_modelagem_tri b USING (ncodpers)
+    WHERE t.qtd_contratou > 0 AND t.qtd_deixou > 0 AND (%s) = 0 AND t.tri_idx IN (%s)",
+    mesmo_prod, paste(tri_treino, collapse = ", "))),
+  "Contratou no 2T16" = sel("
+    SELECT MIN(ncodpers) AS ncodpers FROM base_modelagem_tri
+    WHERE contratou_2T16 = 1 AND tris_sem_contratar IS NOT NULL"),
+  "Sem movimentação" = sel("
+    SELECT MIN(ncodpers) AS ncodpers FROM base_modelagem_tri
+    WHERE obs_2T16 = 1 AND contratou_2T16 = 0 AND deixou_2T16 = 0
+      AND tris_sem_contratar IS NULL AND tris_sem_deixar IS NULL AND qtd_prods_1T16 >= 2")
+)
+if (is.null(names(ids_auditoria))) names(ids_auditoria) <- paste("Cliente", ids_auditoria)
+
+tibble(tipo = names(ids_auditoria), ncodpers = ids_auditoria) |> tab()
+```
+
+```{r auditoria, results = "asis"}
+# HTML cru, para o pandoc não interpretar as tabelas como markdown
+cat_html <- function(x) cat("\n\n```{=html}\n", as.character(x), "\n```\n\n", sep = "")
+
+lista_prod <- function(prefixo, alias = "m") {
+  paste0("NULLIF(CONCAT_WS(', ', ",
+         paste0("CASE WHEN ", alias, ".", prefixo, cur, " = 1 THEN '", dic_prod$nome, "' END", collapse = ", "),
+         "), '')")
+}
+
+prefixos_prod <- "^(posse|tris_sem_usar|tris_sem_contratar|alvo)_"
+rotulo_var <- function(v) {
+  curto_v <- sub(prefixos_prod, "", v)
+  nome_p  <- ifelse(grepl(prefixos_prod, v), dic_prod$nome[match(curto_v, cur)], NA)
+  bloco <- case_when(
+    v == "ncodpers"                                                  ~ "0. Cliente",
+    v %in% c("age", "sexo", "renta", "segmento", "antiguedad", "canal_entrada", "nomprov",
+             "ind_empleado", "tiprel_1mes", "indrel_1mes", "indext", "indresi") ~ "1. Perfil (último valor até mar/16)",
+    grepl("^(contratou|deixou|qtd_prods)_[1-4]T1[56]$", v) & !grepl("2T16$", v) ~ "2. Histórico por trimestre",
+    grepl("^posse_", v) | v == "ativo_1T16"                          ~ "3. Foto do 1T16",
+    grepl("^tris_sem_", v)                                           ~ "4. Tempo (trimestres até o 1T16)",
+    TRUE                                                             ~ "5. Alvo (2T16)"
+  )
+  tibble(variavel = v, produto = nome_p, bloco = bloco)
+}
+vars_base <- rotulo_var(names(dbGetQuery(con, "SELECT * FROM base_modelagem_tri LIMIT 0")))
+
+for (i in seq_along(ids_auditoria)) {
+  id <- ids_auditoria[[i]]
+  cat("\n\n## ", names(ids_auditoria)[i], ": cliente ", id, "\n\n", sep = "")
+
+  # 1. Linhas originais (uma por mês)
+  orig <- dbGetQuery(con, sprintf("
+    SELECT t.fecha_dato, t.age, t.renta, t.segmento, t.ind_actividad_cliente AS ativo,
+           m.n_prods, %s AS produtos_que_tem, %s AS contratou_no_mes, %s AS deixou_no_mes
+    FROM treino t JOIN mensal m USING (ncodpers, fecha_dato)
+    WHERE t.ncodpers = %s ORDER BY t.fecha_dato",
+    lista_prod("p_"), lista_prod("ent_"), lista_prod("sai_"), id)) |>
+    mutate(tri = tri_lab[(as.integer(format(fecha_dato, "%Y")) - 2015) * 4 + (as.integer(format(fecha_dato, "%m")) - 1) %/% 3 + 1],
+           mes = format(fecha_dato, "%m/%Y"), .before = 1) |>
+    select(-fecha_dato)
+
+  cat("\n\n**Linhas originais (tabela `treino`, uma por mês)**\n\n")
+  cat_html(orig |> tab() |> collapse_rows(columns = 1, valign = "top") |> scroll_box(width = "100%"))
+
+  # 2. Resumo por trimestre
+  tri_cli <- dbGetQuery(con, sprintf("
+    SELECT tri, meses_no_tri, observavel, n_prods_fim, %s AS produtos_no_fim,
+           qtd_contratou, %s AS contratou_no_tri, qtd_deixou, %s AS deixou_no_tri
+    FROM trimestral t WHERE ncodpers = %s ORDER BY tri_idx",
+    lista_prod("posse_", "t"), lista_prod("contratou_", "t"), lista_prod("deixou_", "t"), id))
+
+  cat("\n\n**Resumo por trimestre (tabela `trimestral`)**\n\n")
+  cat_html(tri_cli |> tab() |> scroll_box(width = "100%"))
+
+  # 3. Linha única da base de modelagem, em pé
+  prod_cliente <- dbGetQuery(con, sprintf("SELECT %s FROM trimestral WHERE ncodpers = %s",
+    paste0("MAX(usou_", cur, " + contratou_", cur, ") AS ", cur, collapse = ", "), id)) |> unlist()
+  prod_cliente <- names(prod_cliente)[!is.na(prod_cliente) & prod_cliente > 0]
+
+  base <- dbGetQuery(con, sprintf("SELECT * FROM base_modelagem_tri WHERE ncodpers = %s", id)) |>
+    mutate(across(everything(), as.character)) |>
+    pivot_longer(everything(), names_to = "variavel", values_to = "valor") |>
+    left_join(vars_base, by = "variavel") |>
+    mutate(curto_v = sub(prefixos_prod, "", variavel)) |>
+    filter(is.na(produto) | curto_v %in% prod_cliente) |>
+    mutate(valor = ifelse(is.na(valor), "NULL", valor)) |>
+    arrange(bloco) |>
+    select(bloco, variavel, produto, valor)
+
+  cat("\n\n**Linha na base de modelagem (`base_modelagem_tri`, uma linha por cliente)**\n\n")
+  cat_html(base |> tab() |> collapse_rows(columns = 1, valign = "top") |> scroll_box(height = "450px"))
+}
 ```
 
 ## Valores Ausentes
+
 ```{r nulos}
 dbGetQuery(con, "
   SELECT
@@ -283,9 +697,184 @@ dbGetQuery(con, "
     SUM(CASE WHEN segmento IS NULL THEN 1 ELSE 0 END) AS segmento_na,
     SUM(CASE WHEN antiguedad IS NULL OR antiguedad < 0 THEN 1 ELSE 0 END) AS antiguedad_invalida,
     SUM(CASE WHEN canal_entrada IS NULL THEN 1 ELSE 0 END) AS canal_na
-  FROM base_modelagem
+  FROM base_modelagem_tri
 ") |> tab()
-
-
 ```
 
+# Análise Descritiva
+
+Base: `base_modelagem_tri`, isto é, os clientes presentes em mar/16, com uma linha por
+cliente. As taxas de contratação usam só quem foi observado no 2T16 (`obs_2T16 = 1`).
+
+```{r desc-setup}
+pop <- dbGetQuery(con, "SELECT COUNT(*) AS n, SUM(obs_2T16) AS n_obs, AVG(contratou_2T16) AS taxa FROM base_modelagem_tri")
+
+# Faixas usadas nos cruzamentos (NULL vira categoria própria)
+fx_idade <- "CASE WHEN age IS NULL OR age < 14 OR age > 100 THEN 'inválida'
+                  WHEN age < 25 THEN '14-24' WHEN age < 35 THEN '25-34' WHEN age < 45 THEN '35-44'
+                  WHEN age < 55 THEN '45-54' WHEN age < 65 THEN '55-64' ELSE '65+' END"
+fx_renda <- "CASE WHEN renta IS NULL THEN 'sem info'
+                  WHEN renta < 50000 THEN 'a) < 50 mil' WHEN renta < 100000 THEN 'b) 50-100 mil'
+                  WHEN renta < 150000 THEN 'c) 100-150 mil' WHEN renta < 250000 THEN 'd) 150-250 mil'
+                  ELSE 'e) 250 mil+' END"
+fx_antig <- "CASE WHEN antiguedad IS NULL OR antiguedad < 0 THEN 'inválida'
+                  WHEN antiguedad < 12 THEN 'a) < 1 ano' WHEN antiguedad < 36 THEN 'b) 1-3 anos'
+                  WHEN antiguedad < 120 THEN 'c) 3-10 anos' ELSE 'd) 10+ anos' END"
+fx_recen <- "CASE WHEN tris_sem_contratar IS NULL THEN 'nunca'
+                  ELSE CAST(tris_sem_contratar AS VARCHAR) || ' tri' END"
+fx_nprod <- "CASE WHEN qtd_prods_1T16 >= 5 THEN '5+' ELSE CAST(qtd_prods_1T16 AS VARCHAR) END"
+
+tibble(clientes_mar16 = pop$n, observados_no_2T16 = pop$n_obs,
+       taxa_contratou_algum_produto = fmt_pct(pop$taxa, 2)) |> tab()
+```
+
+## Perfil dos clientes
+
+```{r desc-idade}
+dbGetQuery(con, "SELECT age, COUNT(*) AS n FROM base_modelagem_tri WHERE age BETWEEN 14 AND 100 GROUP BY 1") |>
+  ggplot(aes(age, n)) + geom_col(fill = "steelblue", width = 1) +
+  scale_y_continuous(labels = fmt_n) +
+  labs(x = "Idade", y = "Clientes", title = "Distribuição de idade")
+```
+
+```{r desc-renda}
+dbGetQuery(con, "
+  SELECT segmento, renta FROM base_modelagem_tri
+  WHERE renta IS NOT NULL AND segmento IS NOT NULL USING SAMPLE 200000 ROWS") |>
+  ggplot(aes(renta, fill = segmento)) +
+  geom_density(alpha = 0.4) +
+  scale_x_log10(labels = label_number(big.mark = ".", decimal.mark = ",")) +
+  labs(x = "Renda (escala log)", y = "Densidade", fill = NULL,
+       title = "Renda por segmento (amostra de 200 mil clientes)")
+
+dbGetQuery(con, "
+  SELECT COALESCE(segmento, 'sem info') AS segmento, COUNT(*) AS clientes,
+         MEDIAN(renta) AS renda_mediana, MEDIAN(age) AS idade_mediana,
+         MEDIAN(antiguedad) AS antiguidade_mediana_meses, AVG(qtd_prods_1T16) AS media_produtos
+  FROM base_modelagem_tri GROUP BY 1 ORDER BY 1") |>
+  mutate(pct = fmt_pct(clientes / sum(clientes)), .after = clientes,
+         renda_mediana = round(renda_mediana), media_produtos = round(media_produtos, 2)) |> tab()
+```
+
+```{r desc-categoricas, results = "asis"}
+freq <- function(col, top = 10) {
+  dbGetQuery(con, sprintf("
+    SELECT COALESCE(CAST(%1$s AS VARCHAR), 'sem info') AS categoria, COUNT(*) AS clientes
+    FROM base_modelagem_tri GROUP BY 1 ORDER BY 2 DESC", col)) |>
+    mutate(pct = clientes / sum(clientes)) |>
+    mutate(categoria = ifelse(row_number() <= top, categoria, "outros")) |>
+    group_by(categoria) |> summarise(clientes = sum(clientes), pct = sum(pct), .groups = "drop") |>
+    arrange(categoria == "outros", desc(clientes)) |>
+    mutate(variavel = col, .before = 1)
+}
+
+cat_html(bind_rows(freq("sexo"), freq("ativo_1T16"), freq("ind_empleado"), freq("indresi"),
+                   freq("indext"), freq("tiprel_1mes")) |>
+  mutate(pct = fmt_pct(pct)) |> tab() |> collapse_rows(columns = 1, valign = "top"))
+```
+
+```{r desc-canal-prov, fig.height = 4.5}
+bind_rows(freq("canal_entrada", 10), freq("nomprov", 10)) |>
+  mutate(variavel = recode(variavel, canal_entrada = "Canal de entrada (top 10)", nomprov = "Província (top 10)")) |>
+  group_by(variavel) |> mutate(categoria = fct_reorder(categoria, clientes)) |> ungroup() |>
+  ggplot(aes(pct, categoria)) + geom_col(fill = "steelblue") +
+  facet_wrap(~variavel, scales = "free_y") +
+  scale_x_continuous(labels = label_percent(decimal.mark = ",")) +
+  labs(x = "% dos clientes", y = NULL)
+```
+
+## Posse de produtos no fim do 1T16
+
+```{r desc-posse, fig.height = 6}
+posse <- dbGetQuery(con, paste0("SELECT ", paste0("AVG(posse_", cur, ") AS ", cur, collapse = ", "),
+                                " FROM base_modelagem_tri")) |>
+  pivot_longer(everything(), names_to = "curto", values_to = "pct") |>
+  left_join(dic_prod |> select(curto, produto = nome), by = "curto")
+
+posse |>
+  ggplot(aes(pct, fct_reorder(produto, pct))) + geom_col(fill = "steelblue") +
+  geom_text(aes(label = fmt_pct(pct, 2)), hjust = -0.1, size = 3) +
+  scale_x_continuous(labels = label_percent(decimal.mark = ","), expand = expansion(mult = c(0, 0.15))) +
+  labs(x = "% dos clientes que têm o produto em mar/16", y = NULL)
+```
+
+```{r desc-nprods}
+dbGetQuery(con, paste0("SELECT ", fx_nprod, " AS n_produtos, COUNT(*) AS clientes FROM base_modelagem_tri GROUP BY 1 ORDER BY 1")) |>
+  mutate(pct = fmt_pct(clientes / sum(clientes))) |> tab()
+```
+
+```{r desc-coposse, fig.height = 7, fig.width = 9}
+# Co-posse: entre quem tem o produto da linha, % que também tem o da coluna (só produtos com >= 0,5% de posse)
+top <- posse |> filter(pct >= 0.005) |> arrange(desc(pct)) |> pull(curto)
+expr <- unlist(lapply(top, function(a) lapply(top, function(b)
+  sprintf("SUM(posse_%s * posse_%s) / NULLIF(SUM(posse_%s), 0) AS \"%s__%s\"", a, b, a, a, b))))
+ordem <- dic_prod$nome[match(top, cur)]
+dbGetQuery(con, paste0("SELECT ", paste(expr, collapse = ", "), " FROM base_modelagem_tri")) |>
+  pivot_longer(everything(), names_to = c("a", "b"), names_sep = "__", values_to = "pct") |>
+  mutate(a = factor(dic_prod$nome[match(a, cur)], levels = rev(ordem)),
+         b = factor(dic_prod$nome[match(b, cur)], levels = ordem)) |>
+  ggplot(aes(b, a, fill = pct)) + geom_tile() +
+  geom_text(aes(label = round(100 * pct)), size = 2.8) +
+  scale_fill_gradient(low = "white", high = "steelblue", labels = label_percent()) +
+  labs(x = "... também tem", y = "Quem tem", fill = "%",
+       title = "Co-posse de produtos em mar/16 (%), do mais comum para o menos comum") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+## Contratação no 2T16 (alvo)
+
+Taxa por produto entre os **elegíveis**: quem não tinha o produto em mar/16 e foi observado no 2T16.
+
+```{r desc-alvo-produto}
+alvo_prod <- dbGetQuery(con, paste0("SELECT ",
+  paste0("SUM(CASE WHEN posse_", cur, " = 0 AND obs_2T16 = 1 THEN 1 ELSE 0 END) AS eleg__", cur, ", ",
+         "SUM(CASE WHEN posse_", cur, " = 0 AND alvo_", cur, " = 1 THEN 1 ELSE 0 END) AS aq__", cur, collapse = ", "),
+  " FROM base_modelagem_tri")) |>
+  pivot_longer(everything(), names_to = c(".value", "curto"), names_sep = "__") |>
+  left_join(dic_prod |> select(curto, produto = nome), by = "curto") |>
+  transmute(produto, elegiveis = eleg, contrataram = aq, taxa = aq / eleg,
+            pct_das_contratacoes = aq / sum(aq)) |>
+  arrange(desc(contrataram))
+
+alvo_prod |> mutate(taxa = fmt_pct(taxa, 3), pct_das_contratacoes = fmt_pct(pct_das_contratacoes)) |> tab()
+```
+
+Taxa de quem contratou **algum** produto no 2T16 (`contratou_2T16`), por perfil.
+
+```{r desc-alvo-perfil, fig.height = 8}
+taxa_por <- function(expr, nome) {
+  dbGetQuery(con, sprintf("
+    SELECT %s AS grupo, COUNT(*) AS clientes, AVG(contratou_2T16) AS taxa
+    FROM base_modelagem_tri WHERE obs_2T16 = 1 GROUP BY 1 ORDER BY 1", expr)) |>
+    mutate(variavel = nome, grupo = as.character(grupo))
+}
+
+taxas <- bind_rows(
+  taxa_por(fx_idade, "Faixa de idade"),
+  taxa_por(fx_renda, "Faixa de renda"),
+  taxa_por(fx_antig, "Antiguidade"),
+  taxa_por("COALESCE(segmento, 'sem info')", "Segmento"),
+  taxa_por("CASE WHEN ativo_1T16 = 1 THEN 'ativo' ELSE 'inativo' END", "Atividade no fim do 1T16"),
+  taxa_por(fx_nprod, "Nº de produtos no fim do 1T16"),
+  taxa_por(fx_recen, "Trimestres sem contratar"),
+  taxa_por("COALESCE(sexo, 'sem info')", "Sexo")
+)
+
+taxas |>
+  ggplot(aes(taxa, fct_rev(grupo))) + geom_col(fill = "steelblue") +
+  geom_vline(xintercept = pop$taxa, linetype = 2) +
+  facet_wrap(~variavel, scales = "free_y", ncol = 2) +
+  scale_x_continuous(labels = label_percent(accuracy = 0.1, decimal.mark = ",")) +
+  labs(x = "% que contratou algum produto no 2T16", y = NULL,
+       caption = "Linha tracejada: taxa geral")
+```
+
+```{r desc-alvo-perfil-tabela, results = "asis"}
+cat_html(taxas |> select(variavel, grupo, clientes, taxa) |> mutate(taxa = fmt_pct(taxa, 2)) |>
+  tab() |> collapse_rows(columns = 1, valign = "top") |> scroll_box(height = "450px"))
+```
+
+```{r fechar-conexao, include = FALSE}
+# Libera o arquivo .duckdb. No console, rode também dbDisconnect(con, shutdown = TRUE) antes do Knit.
+dbDisconnect(con, shutdown = TRUE)
+```
